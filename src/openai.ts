@@ -154,11 +154,22 @@ export function thinkingLevelToResponsesReasoning(
 
 export function applyRemoteHistoryPayloadPatch(params: {
   payload: JsonRecord;
-  explicitHistory: unknown[];
-}): JsonRecord {
+  summary: string;
+  replacementHistory: unknown[];
+}): JsonRecord | undefined {
+  const input = params.payload.input;
+  if (!Array.isArray(input)) return undefined;
+  const index = input.findIndex((item) =>
+    isRecord(item) && item.role === "user" && (
+      item.content === params.summary ||
+      (Array.isArray(item.content) && item.content.length === 1 && isRecord(item.content[0]) &&
+        item.content[0].type === "input_text" && item.content[0].text === params.summary)
+    )
+  );
+  if (index < 0) return undefined;
   const nextPayload: JsonRecord = {
     ...params.payload,
-    input: params.explicitHistory,
+    input: [...input.slice(0, index), ...params.replacementHistory, ...input.slice(index + 1)],
   };
   delete nextPayload.messages;
   delete nextPayload.previous_response_id;

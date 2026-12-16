@@ -5,7 +5,6 @@
  * reconstruction, session lifecycle cleanup, and provider override registration.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { isRecord, loadConfig } from "./config.ts";
 import { streamOpenAIResponsesWithPhase2B } from "./custom-stream.ts";
 import {
@@ -24,17 +23,16 @@ import {
 } from "./openai.ts";
 import { releaseAllWsSessions, releaseWsSession } from "./openai-ws-stream.ts";
 import {
-  buildCompactionSummaryText,
+  buildCompactionInput,
   buildCompactionResultWithRemoteDetails,
+  buildCompactionSummaryText,
   buildRemoteCompactionDetails,
-  buildToolsPayload,
   callRemoteCompactionEndpoint,
+  extractRemoteCompactionDetails,
   generateBestEffortLocalSummary,
-  messageToResponseItems,
-  messagesToResponseItems,
+  latestCompactionIndex,
   normalizeResponseItemsForPrompt,
-  branchEntryToContextMessage,
-  reconstructRemoteCompactionStateFromBranch,
+  prepareRemoteContext,
 } from "./remote-compaction.ts";
 import {
   clearAllContinuationState,
@@ -70,15 +68,6 @@ function getSessionId(ctx: SessionContextLike): string {
   return ctx.sessionManager.getSessionId();
 }
 
-function getBranchMessages(branchEntries: BranchEntry[]): AgentMessage[] {
-  // Extension messages are `custom_message` entries, not `message` entries; reading only
-  // the latter would leave injected context out of the compaction input entirely.
-  return branchEntries.flatMap((entry) => {
-    const message = branchEntryToContextMessage(entry);
-    return message ? [message] : [];
-  });
-}
-
 function getBranchMessageCount(branchEntries: BranchEntry[]): number {
   return branchEntries.filter((entry) => entry.type === "message" && Boolean(entry.message)).length;
 }
@@ -105,15 +94,15 @@ function clearSessionRuntimeState(sessionId: string | undefined): void {
 
 function syncRemoteState(ctx: SessionContextLike): void {
   const sessionId = getSessionId(ctx);
-  const branchEntries = ctx.sessionManager.getBranch() as Array<{
-    type: string;
-    id: string;
-    details?: unknown;
-    message?: AgentMessage;
-  }>;
-  const state = reconstructRemoteCompactionStateFromBranch({ branchEntries });
-  if (state) {
-    setRemoteCompactionState(sessionId, state);
+  const branch = ctx.sessionManager.getBranch();
+  const checkpoint = branch[latestCompactionIndex(branch)];
+  const remote = extractRemoteCompactionDetails(checkpoint?.details);
+  if (checkpoint && remote) {
+    setRemoteCompactionState(sessionId, {
+      compactionEntryId: checkpoint.id,
+      modelKey: remote.modelKey,
+      replacementHistory: remote.replacementHistory,
+    });
   } else {
     clearRemoteCompactionState(sessionId);
   }
@@ -126,26 +115,6 @@ function getMatchingRemoteState(
   if (!model) return undefined;
   const remoteState = getRemoteCompactionState(sessionId);
   return remoteState && remoteState.modelKey === modelKey(model) ? remoteState : undefined;
-}
-
-function extendRemoteHistoryIfCompatible(params: {
-  sessionId: string;
-  model: TargetModel | undefined;
-  message: AgentMessage;
-}): void {
-  const remoteState = getMatchingRemoteState(params.sessionId, params.model);
-  if (!remoteState || !params.model) return;
-  if (params.message.role === "assistant" && !messageMatchesModel(params.message, params.model)) {
-    return;
-  }
-
-  const items = messageToResponseItems(params.message);
-  if (items.length === 0) return;
-
-  setRemoteCompactionState(params.sessionId, {
-    ...remoteState,
-    explicitHistory: [...remoteState.explicitHistory, ...items],
-  });
 }
 
 function maybeNotifyRequestFeatures(params: {
@@ -168,6 +137,7 @@ function maybeNotifyRequestFeatures(params: {
 
 export default function openaiServerCompactionExtension(pi: ExtensionAPI) {
   const notifiedModels = new Set<string>();
+  let replay: { sessionId: string; compactionEntryId: string; summary: string } | undefined;
 
   pi.registerProvider("openai", {
     api: "openai-responses",
@@ -196,10 +166,12 @@ export default function openaiServerCompactionExtension(pi: ExtensionAPI) {
   pi.on("session_compact", syncAfterSessionChange);
 
   pi.on("model_select", (_event, ctx) => {
+    replay = undefined;
     clearLiveContinuation(getSessionId(ctx));
   });
 
   pi.on("session_shutdown", () => {
+    replay = undefined;
     clearAllContinuationState();
     releaseAllWsSessions();
   });
@@ -212,16 +184,11 @@ export default function openaiServerCompactionExtension(pi: ExtensionAPI) {
     const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
     if (!auth.ok || !auth.apiKey) return undefined;
 
-    const tools = buildToolsPayload(pi.getAllTools(), pi.getActiveTools());
+    const projection = ctx.sessionManager.buildSessionProjection();
+    const { tools, input } = buildCompactionInput(projection, model, pi.getAllTools(), pi.getActiveTools());
     const sessionId = getSessionId(ctx);
     const branchEntries = event.branchEntries as BranchEntry[];
-    const remoteState = getMatchingRemoteState(sessionId, model);
     const observedRequestShape = getResponsesRequestShapeState(sessionId);
-    const fullBranchMessages = getBranchMessages(branchEntries);
-    const responseItems = remoteState
-      ? remoteState.explicitHistory
-      : messagesToResponseItems(fullBranchMessages);
-    const promptResponseItems = normalizeResponseItemsForPrompt(responseItems, model);
     const thinkingLevel = pi.getThinkingLevel();
     const fallbackReasoning = model.reasoning
       ? thinkingLevelToResponsesReasoning(thinkingLevel ?? getBranchThinkingLevel(branchEntries))
@@ -232,7 +199,7 @@ export default function openaiServerCompactionExtension(pi: ExtensionAPI) {
     const [localResult, remoteResult] = await Promise.allSettled([
       generateBestEffortLocalSummary({
         preparation: event.preparation,
-        messages: fullBranchMessages,
+        messages: projection.messages,
         model,
         apiKey: auth.apiKey,
         headers: auth.headers,
@@ -247,7 +214,7 @@ export default function openaiServerCompactionExtension(pi: ExtensionAPI) {
         apiKey: auth.apiKey,
         headers: auth.headers,
         sessionId,
-        input: promptResponseItems,
+        input,
         instructions: ctx.getSystemPrompt(),
         tools,
         parallelToolCalls: true,
@@ -295,12 +262,6 @@ export default function openaiServerCompactionExtension(pi: ExtensionAPI) {
     const sessionId = getSessionId(ctx);
     const model = ctx.model;
 
-    extendRemoteHistoryIfCompatible({
-      sessionId,
-      model,
-      message: event.message,
-    });
-
     const cfg = loadConfig(ctx.cwd);
     if (!cfg.enabled || !supportsPreviousResponseId(model, cfg)) return;
     if (!messageMatchesModel(event.message, model)) return;
@@ -314,6 +275,19 @@ export default function openaiServerCompactionExtension(pi: ExtensionAPI) {
       updatedAt: Date.now(),
       contextLength: getBranchMessageCount(ctx.sessionManager.getBranch() as BranchEntry[]),
     });
+  });
+
+  pi.on("context_with_system", (event, ctx) => {
+    replay = undefined;
+    const model = ctx.model;
+    if (!model || !supportsRemoteCompactionModel(model)) return;
+    const sessionId = getSessionId(ctx);
+    const state = getMatchingRemoteState(sessionId, model);
+    if (!state || !loadConfig(ctx.cwd).enabled) return;
+    const prepared = prepareRemoteContext(ctx.sessionManager, event.messages, state.compactionEntryId);
+    if (!prepared) return;
+    replay = { sessionId, compactionEntryId: state.compactionEntryId, summary: prepared.summary };
+    return { messages: prepared.messages };
   });
 
   pi.on("before_provider_request", (event, ctx) => {
@@ -331,12 +305,15 @@ export default function openaiServerCompactionExtension(pi: ExtensionAPI) {
     });
     const remoteState = getMatchingRemoteState(sessionId, model);
 
-    if (isOpenAICodexResponsesModel(model)) {
-      if (!remoteState) return undefined;
-      const payload = applyRemoteHistoryPayloadPatch({
+    const remotePayload = remoteState && replay?.sessionId === sessionId &&
+      replay.compactionEntryId === remoteState.compactionEntryId && event.payload.model === model.id
+      ? applyRemoteHistoryPayloadPatch({
         payload: event.payload,
-        explicitHistory: normalizeResponseItemsForPrompt(remoteState.explicitHistory, model) as unknown[],
-      });
+        summary: replay.summary,
+        replacementHistory: normalizeResponseItemsForPrompt(remoteState.replacementHistory, model),
+      }) : undefined;
+    if (isOpenAICodexResponsesModel(model)) {
+      if (!remotePayload) return;
       maybeNotifyRequestFeatures({
         notifiedModels,
         hasUI: ctx.hasUI,
@@ -345,7 +322,7 @@ export default function openaiServerCompactionExtension(pi: ExtensionAPI) {
         model,
         features: ["remote_compaction_history"],
       });
-      return payload;
+      return remotePayload;
     }
 
     if (!supportsPreviousResponseId(model, cfg)) return undefined;
@@ -357,14 +334,14 @@ export default function openaiServerCompactionExtension(pi: ExtensionAPI) {
         : undefined;
 
     const payload = applyPayloadPatch({
-      payload: event.payload,
+      payload: remotePayload ?? event.payload,
       model,
       cfg,
       previousResponseId,
     });
 
     const features = ["store=true", "context_management"];
-    if (remoteState !== undefined) {
+    if (remotePayload !== undefined) {
       features.push("remote_compaction_history");
     } else if (previousResponseId) {
       features.push("previous_response_id");

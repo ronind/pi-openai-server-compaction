@@ -6,6 +6,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer } from "ws";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import { getModel } from "@earendil-works/pi-ai/compat";
+import { convertToLlm, SessionManager } from "@earendil-works/pi-coding-agent";
+import extension from "../src/index.ts";
+import { buildRemoteCompactionDetails } from "../src/remote-compaction.ts";
 import { createOpenAIWebSocketStreamFn, releaseWsSession } from "../src/openai-ws-stream.ts";
 
 async function withServer(run) {
@@ -33,6 +36,45 @@ function completed(id = "response-test") {
     usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
   } };
 }
+
+test("direct WebSocket replay retains the current user and request-only context", { timeout: 5000 }, async () => {
+  await withServer(async ({ server, model, stream, options }) => {
+    const sessionManager = SessionManager.inMemory();
+    const ctx = { sessionManager, cwd: process.cwd(), model, hasUI: false };
+    const hooks = new Map();
+    extension({ registerProvider() {}, on: (name, handler) => hooks.set(name, handler) });
+    const emit = (name, event = {}) => hooks.get(name)?.({ type: name, ...event }, ctx);
+    const checkpoint = { type: "compaction", encrypted_content: "socket-checkpoint" };
+    const kept = sessionManager.appendMessage({ role: "user", content: "old question", timestamp: 1 });
+    sessionManager.appendCompaction("local summary", kept, 1000, {
+      remoteCompaction: buildRemoteCompactionDetails(model, [checkpoint]),
+    }, true);
+    emit("session_start");
+    try {
+      sessionManager.appendMessage({ role: "user", content: "new question", timestamp: 2 });
+      const messages = [...sessionManager.buildSessionContext().messages,
+        { role: "custom", customType: "policy", content: "temporary hint", timestamp: 3, display: false }];
+      const prepared = emit("context_with_system", { messages })?.messages ?? messages;
+      const context = normalizeContext({ systemPrompt: "current instructions", messages: convertToLlm(prepared) });
+      let request;
+      server.on("connection", (socket) => socket.on("message", (data) => {
+        request = JSON.parse(data.toString());
+        socket.send(JSON.stringify(completed()));
+      }));
+      const result = await stream(model, context, {
+        ...options, sessionId: sessionManager.getSessionId(),
+        onPayload: payload => emit("before_provider_request", { payload }),
+      }).result();
+      assert.equal(result.stopReason, "stop");
+      assert.equal(request.instructions, "current instructions");
+      assert.deepEqual(request.input[0], checkpoint);
+      assert.deepEqual(request.input.slice(1).map(item => item.content), ["new question", "temporary hint"]);
+      assert.equal(request.previous_response_id, undefined);
+    } finally {
+      emit("session_shutdown");
+    }
+  });
+});
 
 test("WebSocket stream observes response headers and awaits provider events in wire order", { timeout: 5000 }, async () => {
   await withServer(async ({ server, model, context, stream, options }) => {

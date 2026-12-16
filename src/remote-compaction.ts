@@ -11,7 +11,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { arch, platform, release } from "node:os";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { SessionBeforeCompactEvent, ToolInfo } from "@earendil-works/pi-coding-agent";
+import { isDeepStrictEqual } from "node:util";
+import type { ExtensionContext, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
   compact,
@@ -19,7 +20,7 @@ import {
   serializeConversation,
   type CompactionResult,
 } from "@earendil-works/pi-coding-agent";
-import { calculateCost, type Model, type ProviderHeaders, type Usage } from "@earendil-works/pi-ai";
+import { calculateCost, getCurrentTools, type Model, type ProviderHeaders, type Tool, type Usage } from "@earendil-works/pi-ai";
 import { complete } from "@earendil-works/pi-ai/compat";
 import { isRecord } from "./config.ts";
 import {
@@ -97,13 +98,57 @@ export type RemoteCompactionSessionState = {
   compactionEntryId: string;
   modelKey: string;
   replacementHistory: ResponseItem[];
-  explicitHistory: ResponseItem[];
 };
 
 export type RemoteCompactionResult = {
   output: ResponseItem[];
   usage?: RemoteCompactionUsageSnapshot;
 };
+
+type Projection = ReturnType<ExtensionContext["sessionManager"]["buildSessionProjection"]>;
+
+function splitAtCompaction({ entries }: Projection) {
+  const checkpoint = entries[0]?.sourceEntry;
+  if (checkpoint?.type !== "compaction") return;
+  const remote = extractRemoteCompactionDetails(checkpoint.details);
+  if (!remote) return;
+  const firstNew = entries.findIndex(({ sourceEntry }) => sourceEntry.parentId === checkpoint.id);
+  const boundary = firstNew < 0 ? entries.length : firstNew;
+  for (let i = boundary; i < entries.length; i++) {
+    for (const message of entries[i].messages) {
+      if (message.role === "assistant" && !assistantMessageMatchesModelKey(message, remote.modelKey)) return;
+    }
+  }
+  return { checkpoint, boundary };
+}
+
+export function prepareRemoteContext(
+  session: ExtensionContext["sessionManager"],
+  messages: AgentMessage[],
+  compactionEntryId: string,
+): { summary: string; messages: AgentMessage[] } | undefined {
+  const projection = session.buildSessionProjection();
+  const span = splitAtCompaction(projection);
+  if (span?.checkpoint.id !== compactionEntryId) return undefined;
+  const { entries } = projection;
+  const summaryIndex = messages.findIndex((message) => message.role === "compactionSummary");
+  const summary = messages[summaryIndex];
+  if (summary?.role !== "compactionSummary" || !isDeepStrictEqual(summary, entries[0].messages.at(-1))) return undefined;
+  const [portable] = convertToLlm([summary]);
+  if (portable?.role !== "user" || !Array.isArray(portable.content)) return undefined;
+  const [text] = portable.content;
+  if (text?.type !== "text") return undefined;
+
+  const start = summaryIndex + 1;
+  let end = start;
+  for (const entry of entries.slice(1, span.boundary)) {
+    for (const retained of entry.messages) {
+      if (!isDeepStrictEqual(messages[end], retained)) return undefined;
+      end++;
+    }
+  }
+  return { summary: text.text, messages: [...messages.slice(0, start), ...messages.slice(end)] };
+}
 
 // Pi 0.80.9's CompactionResult type does not include usage. Use this
 // intersection for result objects so adding usage stays excess-property
@@ -432,6 +477,7 @@ function buildPortableSummaryPrompt(conversation: string, customInstructions?: s
  * `compactionSummary` - and flattens each one into a user-role context message before it
  * reaches the provider (`convertToLlm` in `@earendil-works/pi-coding-agent`).
  *
+ * TODO-UPDATE-COMMENT: Pi now owns the request tail. This conversion supplies compaction input.
  * The replacement history built from these items *replaces* Pi's own request input once a
  * remote compaction exists, so a message that is not converted here is not merely missing
  * from a cache: it is dropped from the request Pi intended to send. Mirror Pi's flattening
@@ -445,7 +491,11 @@ function nonLlmMessageToUserContent(message: AgentMessage): ResponseContentItem[
   return contentToResponseContentItems(flattened.content);
 }
 
-export function messageToResponseItems(message: AgentMessage): ResponseItem[] {
+export function messageToResponseItems(
+  message: AgentMessage,
+  grammarInputs?: ReadonlyMap<string, string>,
+  model?: Model<any>,
+): ResponseItem[] {
   const items: ResponseItem[] = [];
 
   if (message.role === "user") {
@@ -488,13 +538,19 @@ export function messageToResponseItems(message: AgentMessage): ResponseItem[] {
       if (block.type !== "toolCall") continue;
 
       flushText();
-      const callId = typeof block.id === "string" ? block.id.split("|", 1)[0] : block.id;
-      items.push({
-        type: "function_call",
+      const common = {
         name: block.name,
-        call_id: typeof callId === "string" ? callId : String(callId),
-        arguments: JSON.stringify(block.arguments ?? {}),
-      });
+        call_id: String(block.id).split("|", 1)[0],
+        ...(block.namespace && model && message.provider === model.provider && message.model === model.id
+          ? { namespace: block.namespace } : {}),
+      };
+      const property = grammarInputs?.get(block.name);
+      const input = property && block.arguments?.[property];
+      if (typeof input === "string") {
+        items.push({ type: "custom_tool_call", ...common, input });
+      } else {
+        items.push({ type: "function_call", ...common, arguments: JSON.stringify(block.arguments ?? {}) });
+      }
     }
 
     flushText();
@@ -503,7 +559,7 @@ export function messageToResponseItems(message: AgentMessage): ResponseItem[] {
 
   if (message.role === "toolResult") {
     items.push({
-      type: "function_call_output",
+      type: grammarInputs?.has(message.toolName) ? "custom_tool_call_output" : "function_call_output",
       call_id: message.toolCallId.split("|", 1)[0],
       output: toolResultContentToOutput(message.content),
     });
@@ -518,8 +574,13 @@ export function messageToResponseItems(message: AgentMessage): ResponseItem[] {
   return items;
 }
 
-export function messagesToResponseItems(messages: AgentMessage[]): ResponseItem[] {
-  return messages.flatMap((message) => messageToResponseItems(message));
+export function messagesToResponseItems(messages: AgentMessage[], tools: Tool[] = [], model?: Model<any>): ResponseItem[] {
+  const grammarInputs = new Map<string, string>();
+  for (const tool of tools) {
+    const grammar = toolGrammar(tool, model);
+    if (grammar) grammarInputs.set(tool.name, grammar.property);
+  }
+  return messages.flatMap((message) => messageToResponseItems(message, grammarInputs, model));
 }
 
 function cloneResponseItem(item: ResponseItem): ResponseItem {
@@ -756,21 +817,57 @@ export function buildRemoteCompactionV2History(
   ];
 }
 
-function toolInfoToResponseTool(tool: ToolInfo): Record<string, unknown> {
-  return {
-    type: "function",
-    name: tool.name,
-    description: tool.description,
-    parameters: tool.parameters,
-  };
+function toolGrammar(tool: Tool, model?: Model<any>) {
+  const compat = model?.compat;
+  if (!compat || !("supportsOpenAIGrammarTools" in compat) || !compat.supportsOpenAIGrammarTools) return;
+  const config = tool.constrainedSampling;
+  if (!config || config.type !== "grammar" || !isRecord(tool.parameters)) return;
+  const { required, properties } = tool.parameters;
+  if (!Array.isArray(required) || required.length !== 1 || !isRecord(properties)) return;
+  const property = required[0];
+  if (typeof property !== "string" || !isRecord(properties[property]) || properties[property].type !== "string") return;
+  const { openai_lark, openai_regex } = config.variants;
+  const syntax = openai_lark?.trim() ? "lark" : "regex";
+  const definition = syntax === "lark" ? openai_lark : openai_regex;
+  if (!definition?.trim()) return;
+  return { property, format: { type: "grammar", syntax, definition } };
 }
 
 export function buildToolsPayload(
-  allTools: ToolInfo[],
+  allTools: Tool[],
   activeToolNames: string[],
+  model?: Model<any>,
 ): Record<string, unknown>[] {
   const active = new Set(activeToolNames);
-  return allTools.filter((tool) => active.has(tool.name)).map(toolInfoToResponseTool);
+  return allTools.filter((tool) => active.has(tool.name)).map((tool) => {
+    const common = { name: tool.name, description: tool.description };
+    const grammar = toolGrammar(tool, model);
+    return grammar
+      ? { type: "custom", ...common, format: grammar.format }
+      : { type: "function", ...common, parameters: tool.parameters };
+  });
+}
+
+export function buildCompactionInput(
+  projection: Projection,
+  model: Model<any>,
+  definitions: Tool[],
+  activeNames: string[],
+) {
+  const transcript = getCurrentTools(convertToLlm(projection.messages));
+  const byName = new Map(transcript.map((tool) => [tool.name, tool]));
+  const active = new Set(activeNames);
+  const tools = definitions.filter((tool) => active.has(tool.name)).map((tool) => byName.get(tool.name) ?? tool);
+  const span = splitAtCompaction(projection);
+  const remote = span && reconstructRemoteCompactionStateFromBranch({
+    branchEntries: [span.checkpoint, ...projection.entries.slice(span.boundary).flatMap(({ sourceEntry, messages }) =>
+      messages.map((message) => ({ type: "message", id: sourceEntry.id, message }))
+    )],
+    tools,
+    model,
+  });
+  const input = remote?.explicitHistory ?? messagesToResponseItems(projection.messages, tools, model);
+  return { input: normalizeResponseItemsForPrompt(input, model), tools: buildToolsPayload(tools, activeNames, model) };
 }
 
 export async function generatePortableSummary(params: {
@@ -1160,41 +1257,39 @@ export function branchEntryToContextMessage(entry: {
   return undefined;
 }
 
+export function latestCompactionIndex(entries: readonly { type: string }[]): number {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i].type === "compaction") return i;
+  }
+  return -1;
+}
+
 export function reconstructRemoteCompactionStateFromBranch(params: {
   branchEntries: Array<{ type: string; id: string; details?: unknown; message?: AgentMessage }>;
-}): RemoteCompactionSessionState | undefined {
-  let latestCompactionIndex = -1;
-  let latestCompactionEntryId = "";
-  let latestDetails: RemoteCompactionDetails | undefined;
+  tools?: Tool[];
+  model?: Model<any>;
+}): (RemoteCompactionSessionState & { explicitHistory: ResponseItem[] }) | undefined {
+  const index = latestCompactionIndex(params.branchEntries);
+  const latest = params.branchEntries[index];
+  const latestDetails = extractRemoteCompactionDetails(latest?.details);
+  if (!latestDetails || (params.model && latestDetails.modelKey !== modelKey(params.model))) return;
 
-  params.branchEntries.forEach((entry, index) => {
-    if (entry.type !== "compaction") return;
-    latestCompactionIndex = index;
-    latestCompactionEntryId = entry.id;
-    latestDetails = extractRemoteCompactionDetails(entry.details);
-  });
+  const trailingMessages: AgentMessage[] = [];
+  let pendingTurnItems: AgentMessage[] = [];
 
-  if (!latestDetails || latestCompactionIndex < 0) return undefined;
-
-  const trailingMessages: ResponseItem[] = [];
-  let pendingTurnItems: ResponseItem[] = [];
-
-  for (const entry of params.branchEntries.slice(latestCompactionIndex + 1)) {
+  for (const entry of params.branchEntries.slice(index + 1)) {
     const message = branchEntryToContextMessage(entry);
     if (!message) continue;
 
-    const items = messageToResponseItems(message);
-    if (items.length === 0) continue;
-
     if (message.role === "assistant") {
       if (assistantMessageMatchesModelKey(message, latestDetails.modelKey)) {
-        trailingMessages.push(...pendingTurnItems, ...items);
+        trailingMessages.push(...pendingTurnItems, message);
       }
       pendingTurnItems = [];
       continue;
     }
 
-    pendingTurnItems.push(...items);
+    pendingTurnItems.push(message);
   }
 
   // A turn that has not been answered yet - the common shape when a session is resumed or
@@ -1203,10 +1298,10 @@ export function reconstructRemoteCompactionStateFromBranch(params: {
   trailingMessages.push(...pendingTurnItems);
 
   return {
-    compactionEntryId: latestCompactionEntryId,
+    compactionEntryId: latest.id,
     modelKey: latestDetails.modelKey,
     replacementHistory: latestDetails.replacementHistory,
-    explicitHistory: [...latestDetails.replacementHistory, ...trailingMessages],
+    explicitHistory: [...latestDetails.replacementHistory, ...messagesToResponseItems(trailingMessages, params.tools, params.model)],
   };
 }
 

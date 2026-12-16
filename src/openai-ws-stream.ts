@@ -48,10 +48,7 @@ import {
   buildAssistantMessageWithZeroUsage,
   buildStreamErrorAssistantMessage,
 } from "./stream-message-shared.ts";
-import {
-  buildCodexWebSocketHeaders,
-  normalizeResponseItemsForPrompt,
-} from "./remote-compaction.ts";
+import { buildCodexWebSocketHeaders } from "./remote-compaction.ts";
 import {
   getContinuationState,
   getRemoteCompactionState,
@@ -614,10 +611,7 @@ export function selectInputItemsForContinuation(params: {
   const { context, model, session, currentModelKey, remoteCompactionState, previousResponseId } = params;
 
   if (remoteCompactionState && remoteCompactionState.modelKey === currentModelKey) {
-    return normalizeResponseItemsForPrompt(
-      remoteCompactionState.explicitHistory,
-      model,
-    ) as Array<InputItem | Record<string, unknown>>;
+    return buildFullInput(context, model);
   }
 
   if (previousResponseId && session.lastContextLength > 0) {
@@ -740,7 +734,6 @@ async function fallbackToHttp(
       if (payload && typeof payload === "object") {
         const payloadObj = { ...(payload as Record<string, unknown>) };
         if (remoteCompactionState && remoteCompactionState.modelKey === modelKey(model)) {
-          payloadObj.input = normalizeResponseItemsForPrompt(remoteCompactionState.explicitHistory, model) as unknown[];
           delete payloadObj.previous_response_id;
           nextPayload = payloadObj;
         } else if (
