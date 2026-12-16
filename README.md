@@ -75,7 +75,7 @@ pi -e ./src/index.ts --model openai/gpt-5.6-luna
 ## Requirements
 
 - Node `>=22.19.0`
-- Pi `1.2.0` (tested target)
+- Pi `1.10.0` (tested target)
 - Auth/config for the model you want to use must already work in Pi
 - A supported OpenAI Responses model, e.g. `openai/gpt-5.6-sol` or `openai-codex/gpt-5.6-sol`
 
@@ -124,7 +124,7 @@ Users should be aware:
 
 Config is read from:
 
-- `~/.pi/agent/openai-server-compaction.json` (global)
+- `openai-server-compaction.json` in Pi's agent directory (`PI_CODING_AGENT_DIR` or Pi's default)
 - `.pi/openai-server-compaction.json` (project-local, takes precedence)
 
 ```json

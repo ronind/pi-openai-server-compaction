@@ -3,6 +3,8 @@
 This changelog intentionally starts at **0.1.0**.
 
 ## Unreleased
+- read global settings from Pi's agent directory, including `PI_CODING_AGENT_DIR` overrides
+- test the extension on Pi 1.10.0
 - target Pi 1.2.0 and verify WebSocket response/provider-event hooks with offline tests
 - await provider observers in wire order and stop queued event delivery after cancellation or observer failure
 - fix extension loading on Pi 1.0.2 by avoiding pi-ai utils subpath aliases while preserving nullable, case-insensitive provider headers
