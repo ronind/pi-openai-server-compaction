@@ -92,13 +92,16 @@ For direct `openai/*` models between compactions, the extension also:
 - Uses `previous_response_id` for live continuation when safe
 - Provides a WebSocket-backed transport path with HTTP fallback
 
-For `openai-codex/*` models, the extension preserves the built-in Codex transport and only injects reconstructed remote compaction history after compaction boundaries.
+For `openai-codex/*` models, Pi still owns the transport. On a matching
+request the extension replaces the compacted part of the conversation.
+Pi keeps its system and developer messages, tool declarations, configuration
+updates, new turns and temporary context from other extensions.
 
 ## How compaction works
 
 On Pi compaction events for supported models, the extension:
 
-1. Generates a **portable Pi text summary** (full-branch summary with fallback to Pi's built-in compaction helper)
+1. Generates a **portable Pi text summary** from Pi's current session projection, with a fallback to Pi's built-in compaction helper
 2. Calls `POST /v1/responses` with the conversation history, a trailing `compaction_trigger`, system prompt, tools, reasoning config, and text config
 3. Retains recent user messages and stores them with the returned opaque `compaction` item in `CompactionEntry.details.remoteCompaction`
 4. Persists remote compaction usage metadata when the backend returns it
@@ -109,7 +112,9 @@ The compaction request mirrors the shape of surrounding normal requests (reasoni
 
 The extension clears live continuation state on: session start/reload/resume, switch/fork, tree navigation, compaction completion, model selection, and shutdown.
 
-Remote compaction history is only replayed for compatible models. Cross-model turns are filtered from reconstructed replay history to prevent contamination after resume or tree navigation.
+Replay requires a matching model, checkpoint and retained messages. If a turn
+used another model after compaction, Pi keeps the portable conversation even
+after switching back. This preserves the intervening messages.
 
 ## Data handling
 
@@ -189,7 +194,7 @@ PI_OPENAI_SERVER_COMPACTION_TEST_MODEL=openai-codex/gpt-5.6-sol npm run test:liv
 - Pi's local JSONL/tree model remains authoritative
 - Opaque remote compaction artifacts are only reused for compatible OpenAI Responses turns
 - Switching to a different provider/model falls back to Pi's text-summary portability path
-- Pi 1.2.0 persists and aggregates successful local and remote compaction usage
+- Pi 1.10.0 persists and aggregates successful local and remote compaction usage
   in session stats. Remote usage is also retained in `details.remoteCompaction.usage`.
 - This fork includes the context-preservation fix from upstream PR #18 and the
   usage-reporting fix from PR #15. Older Pi versions are no longer the tested target.

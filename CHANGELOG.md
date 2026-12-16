@@ -3,6 +3,8 @@
 This changelog intentionally starts at **0.1.0**.
 
 ## Unreleased
+- preserve Pi's prompt, tools, request settings and temporary context when replaying a compatible remote checkpoint
+- read the current session projection on repeated compactions and retain grammar tool calls, outputs and namespaces
 - read global settings from Pi's agent directory, including `PI_CODING_AGENT_DIR` overrides
 - test the extension on Pi 1.10.0
 - target Pi 1.2.0 and verify WebSocket response/provider-event hooks with offline tests

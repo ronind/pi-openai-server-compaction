@@ -39,7 +39,7 @@ In practice, that means keeping two representations of context alive at once:
 5. `src/openai-ws-stream.ts` either:
    - sends the request over the OpenAI Responses WebSocket transport, or
    - falls back to Pi's default HTTP Responses streaming path.
-6. For `openai-codex/*`, the extension mostly leaves the built-in Codex provider transport alone and only injects reconstructed remote-compaction history when needed.
+6. For `openai-codex/*`, Pi keeps its built-in transport. The same checkpoint replacement runs on the Codex, direct HTTP and direct WebSocket paths.
 7. When a compatible assistant message completes, `src/index.ts` records the new `responseId` as continuation state only for the backends that support `previous_response_id`.
 
 ### Compaction turn
@@ -55,6 +55,16 @@ In practice, that means keeping two representations of context alive at once:
 6. Pi still keeps a text summary so the session remains understandable and portable.
 
 ### Post-compaction continuation
+
+Pi's session projection starts with the latest compaction, then earlier
+messages kept for the portable summary, then new branch entries. During
+`context_with_system` the extension checks that the summary and retained
+messages still match the projection. It removes the duplicated retained
+messages from this request only. During `before_provider_request` it
+substitutes the checkpoint for the exact summary item in Pi's serialized
+input. Tool declarations and temporary context stay in their original order.
+When the projection has changed or includes a reply from another model,
+Pi keeps its portable projection.
 
 For later direct OpenAI Responses turns, the extension prefers:
 
@@ -154,7 +164,7 @@ Responsibilities:
 
 Loads and normalizes configuration from:
 
-- `~/.pi/agent/openai-server-compaction.json`
+- `openai-server-compaction.json` under Pi's `getAgentDir()`
 - `.pi/openai-server-compaction.json`
 - environment variables
 
@@ -179,8 +189,8 @@ The extension intentionally avoids reusing provider-native continuity blindly.
 Important safety rules:
 
 - remote replacement history is only reused for compatible OpenAI/OpenAI Codex Responses models
-- in-memory remote history is only extended while the active model still matches the compaction model
-- reconstructed remote history only replays post-compaction turns whose assistant completions match the compaction model, avoiding cross-model pollution after resume/tree reload
+- Pi supplies the current conversation after the checkpoint, including edits and temporary context
+- a subsequent compaction reads the session projection again so it also sees messages added while idle
 - live `previous_response_id` state is cleared on key session/model lifecycle boundaries
 - HTTP fallback remains available if the WS path is unavailable or unsafe
 
